@@ -195,7 +195,7 @@ def main():
                      "legacy_ran": old, "new_ran": new,
                      "legacy_correct": old == expected, "new_correct": new == expected})
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    OUT.write_text(json.dumps(rows, indent=1) + "\n", encoding="utf-8", newline="\n")
+    OUT.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8", newline="\n")
     print(f"{'id':6} {'expected':8} {'legacy':7} {'new':7} scenario")
     for r in rows:
         f = lambda ran, ok: ("run" if ran else "block") + ("" if ok else " ✗")
