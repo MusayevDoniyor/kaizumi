@@ -179,6 +179,7 @@ class KaizumiUI:
         self._arcade_image = None
         self._arcade = VisionArcade()
         self._deck_buttons = []
+        self._deck_labels = []
 
         self._theme = _load_theme_name()
         self.col    = dict(THEMES[self._theme])
@@ -194,14 +195,14 @@ class KaizumiUI:
                             bg=self.col["bg"], highlightthickness=0)
         self.bg.place(x=0, y=0)
 
-        # ── JARVIS command deck ────────────────────────────────────────────
+        # ── Command deck ───────────────────────────────────────────────────
         # This is intentionally built from native Tk widgets so it remains
         # lightweight and works together with the existing animated canvas.
         self._build_command_deck()
 
         # ── Log area ─────────────────────────────────────────────────────────
         LW = max(320, W - 440) if W >= 900 else int(W * 0.72)
-        LH = int(H * 0.11)
+        LH = int(H * 0.17)
         LOG_Y = H - LH - int(H * 0.13)
         self.log_frame = tk.Frame(self.root, bg=self.col["panel"],
                                   highlightbackground=self.col["mid"],
@@ -307,6 +308,14 @@ class KaizumiUI:
             ("FOCUS MODE", "start focus mode"),
         ]:
             self._deck_button(self._left_deck, label, command)
+        self._deck_label(self._left_deck, "ONE-SHOT SCANS")
+        for label, command in [("SNAPSHOT", "take a camera snapshot"),
+                                ("FACE COUNT", "count faces in front of the camera"),
+                                ("READ QR", "read a QR code with the camera"),
+                                ("READ TEXT", "read text with the camera"),
+                                ("REMOVE BACKGROUND", "remove the background from the camera subject"),
+                                ("DESCRIBE SCENE", "describe everything visible to the camera")]:
+            self._deck_button(self._left_deck, label, command)
 
         self._deck_label(self._right_deck, "CAMERA CONTROL")
         self._deck_button(self._right_deck, "OPEN CAMERA PREVIEW", "__open_preview__")
@@ -318,14 +327,6 @@ class KaizumiUI:
         self._deck_button(self._right_deck, "START RECORDING", "__record_start__")
         self._deck_button(self._right_deck, "STOP RECORDING", "__record_stop__")
         self._deck_button(self._right_deck, "STOP VISION", "stop vision", "STANDBY")
-        self._deck_label(self._right_deck, "ONE-SHOT SCANS")
-        for label, command in [("SNAPSHOT", "take a camera snapshot"),
-                                ("FACE COUNT", "count faces in front of the camera"),
-                                ("READ QR", "read a QR code with the camera"),
-                                ("READ TEXT", "read text with the camera"),
-                                ("REMOVE BACKGROUND", "remove the background from the camera subject"),
-                                ("DESCRIBE SCENE", "describe everything visible to the camera")]:
-            self._deck_button(self._right_deck, label, command)
         self._vision_status = tk.Label(self._right_deck, text="● STANDBY", anchor="w",
                                        bg=self.col["panel"], fg=self.col["green"],
                                        font=("Consolas", 9, "bold"))
@@ -344,9 +345,10 @@ class KaizumiUI:
                  font=("Consolas", 10, "bold")).pack(fill="x", padx=12, pady=(12, 8))
 
     def _deck_label(self, parent, text, compact=False):
-        tk.Label(parent, text=text, anchor="w", bg=self.col["panel"], fg=self.col["dim"],
-                 font=("Consolas", 8 if compact else 8, "bold")).pack(fill="x", padx=12,
-                 pady=(5 if compact else 10, 3))
+        label = tk.Label(parent, text=text, anchor="w", bg=self.col["panel"], fg=self.col["mid"],
+                         font=("Consolas", 8, "bold"))
+        label.pack(fill="x", padx=12, pady=(5 if compact else 10, 3))
+        self._deck_labels.append(label)
 
     def _deck_button(self, parent, text, command, mode=None):
         btn = tk.Button(parent, text="▸  " + text, anchor="w", command=lambda: self._deck_command(command, mode),
@@ -584,6 +586,8 @@ class KaizumiUI:
                         widget.configure(bg=self.col["panel"])
                     except tk.TclError:
                         pass
+        for label in getattr(self, "_deck_labels", []):
+            label.configure(fg=self.col["mid"])
         for btn in getattr(self, "_deck_buttons", []):
             btn.configure(bg=self.col["input"], fg=self.col["text"],
                           activebackground=self.col["pri"], activeforeground=self.col["bg"],
@@ -637,8 +641,9 @@ class KaizumiUI:
         fill = "#211900" if active else self.col["panel"]
         fg = self.col["acc2"] if active else self.col["text"]
         label = " TEXT-ONLY" if active else " VOICE ON"
-        c.create_rectangle(0, 0, 150, 32, outline=border, fill=fill, width=1)
-        c.create_text(75, 16, text=f"▣{label}", fill=fg, font=("Segoe UI", 10, "bold"))
+        w, h = int(c["width"]), int(c["height"])
+        c.create_rectangle(0, 0, w - 1, h - 1, outline=border, fill=fill, width=1)
+        c.create_text(w // 2, h // 2, text=label.strip(), fill=fg, font=("Segoe UI", 9, "bold"))
 
     def _toggle_silent_mode(self):
         self.silent_mode = not self.silent_mode
@@ -663,9 +668,10 @@ class KaizumiUI:
             label  = " LIVE"
             fg     = self.col["green"]
 
-        c.create_rectangle(0, 0, 110, 32, outline=border, fill=fill, width=1)
-        c.create_text(55, 16, text=f"{icon}{label}",
-                      fill=fg, font=("Segoe UI", 10, "bold"))
+        w, h = int(c["width"]), int(c["height"])
+        c.create_rectangle(0, 0, w - 1, h - 1, outline=border, fill=fill, width=1)
+        c.create_text(w // 2, h // 2, text=f"{icon}{label}",
+                      fill=fg, font=("Segoe UI", 9, "bold"))
 
     def _toggle_mute(self):
         self.muted = not self.muted
@@ -740,7 +746,7 @@ class KaizumiUI:
     def _relayout(self):
         W, H = self.W, self.H
         LW = max(320, W - 440) if W >= 900 else int(W * 0.72)
-        LH = int(H * 0.11)
+        LH = int(H * 0.17)
         LOG_Y = H - LH - int(H * 0.13)
         self.log_frame.place(x=(W - LW) // 2, y=LOG_Y, width=LW, height=LH)
         INPUT_Y = LOG_Y + LH + 6
@@ -752,13 +758,23 @@ class KaizumiUI:
         self._clear_btn.place(x=x0 + INP_W + 4, y=INPUT_Y, width=CLR_W, height=46)
         self._send_btn.place(x=x0 + INP_W + CLR_W + 8, y=INPUT_Y,
                              width=BTN_W, height=46)
-        footer_y = min(H - 38, INPUT_Y + 52)
-        self._mute_canvas.place(x=18, y=footer_y)
-        if getattr(self, "_silent_canvas", None) is not None:
-            self._silent_canvas.place(x=136, y=footer_y)
         if W >= 900:
-            self._left_deck.place(x=16, y=96, width=184, height=max(260, H - 210))
-            self._right_deck.place(x=W - 216, y=96, width=200, height=max(260, H - 210))
+            # Left column, level with the input bar (below the left deck).
+            sizes = [(self._mute_canvas, 16, 88), (getattr(self, "_silent_canvas", None), 112, 88)]
+            btn_y, btn_h = INPUT_Y, 46
+        else:
+            sizes = [(self._mute_canvas, 18, 110), (getattr(self, "_silent_canvas", None), 136, 150)]
+            btn_y, btn_h = min(H - 74, INPUT_Y + 52), 32
+        for canvas, x, w in sizes:
+            if canvas is not None:
+                canvas.configure(width=w, height=btn_h)
+                canvas.place(x=x, y=btn_y)
+        self._draw_mute_button()
+        self._draw_silent_button()
+        if W >= 900:
+            deck_h = max(260, INPUT_Y - 8 - 96)
+            self._left_deck.place(x=16, y=96, width=184, height=deck_h)
+            self._right_deck.place(x=W - 216, y=96, width=200, height=deck_h)
         else:
             self._left_deck.place_forget()
             self._right_deck.place_forget()
@@ -1079,7 +1095,7 @@ class KaizumiUI:
         c.create_line(0, HDR, W, HDR, fill=col["mid"], width=1)
         c.create_text(W // 2, 16, text=SYSTEM_NAME,
                       fill=col["pri"], font=("Segoe UI", 15, "bold"))
-        c.create_text(W // 2, 36, text="Just A Rather Very Intelligent System",
+        c.create_text(W // 2, 36, text="Voice assistant for Windows",
                       fill=col["mid"], font=("Segoe UI", 8))
         c.create_text(16, 16, text=MODEL_BADGE,
                       fill=col["dim"], font=("Segoe UI", 8), anchor="w")
@@ -1164,7 +1180,7 @@ class KaizumiUI:
 
         # Battery + hints — right side
         batt = self._battery_text()
-        hints = "  ".join(x for x in [batt, "[F4] MUTE", "[F5] THEME"] if x)
+        hints = "  ".join(x for x in [batt, "[F4] MUTE", "[F5] THEME", "[F6] TEXT ONLY"] if x)
         c.create_text(W - 16, H - 14, text=hints, fill=col["dim"],
                       font=("Segoe UI", 8), anchor="e")
 
