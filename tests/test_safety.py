@@ -167,5 +167,40 @@ class SanitizeTest(unittest.TestCase):
         self.assertEqual(out["path"], "C:/x")
 
 
+class CodeHelperAutoClassificationTest(unittest.TestCase):
+    """code_helper resolves action='auto' (or no action) to a concrete intent at
+    run time; the gate must classify that resolved intent, not 'auto'."""
+
+    def setUp(self):
+        fd, self.script = tempfile.mkstemp(suffix=".py")
+        os.close(fd)
+
+    def tearDown(self):
+        os.remove(self.script)
+
+    def test_auto_resolving_to_run_is_high(self):
+        args = {"action": "auto", "description": "run it", "file_path": self.script}
+        self.assertEqual(safety.classify("code_helper", args), safety.Risk.HIGH)
+        self.assertTrue(safety.needs_confirmation("code_helper", args))
+
+    def test_missing_action_resolving_to_run_is_high(self):
+        args = {"description": "execute this script", "file_path": self.script}
+        self.assertEqual(safety.classify("code_helper", args), safety.Risk.HIGH)
+
+    def test_auto_resolving_to_build_is_high(self):
+        args = {"action": "auto", "description": "build a small flask app"}
+        self.assertEqual(safety.classify("code_helper", args), safety.Risk.HIGH)
+
+    def test_auto_resolving_to_explain_or_write_is_not_high(self):
+        explain = {"action": "auto", "description": "explain this file", "file_path": self.script}
+        write = {"action": "auto", "description": "write a script that prints hello"}
+        self.assertEqual(safety.classify("code_helper", explain), safety.Risk.MEDIUM)
+        self.assertEqual(safety.classify("code_helper", write), safety.Risk.MEDIUM)
+
+    def test_describe_names_resolved_action(self):
+        args = {"action": "auto", "description": "run it", "file_path": self.script}
+        self.assertEqual(safety.describe("code_helper", args), f"run code for {self.script}")
+
+
 if __name__ == "__main__":
     unittest.main()

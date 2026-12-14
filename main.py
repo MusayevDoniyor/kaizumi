@@ -3,6 +3,7 @@ import threading
 import json
 import sys
 import os
+import re
 import time
 import traceback
 from pathlib import Path
@@ -1846,6 +1847,7 @@ class KaizumiLive:
         self._human_confirmed = False
 
         if face_verify:
+            from actions.vision_gesture import vision_gesture
             identity = await run_sync_tool(
                 lambda: vision_gesture({"action": "verify_identity"}, player=self.ui),
                 "face_identity_verification",

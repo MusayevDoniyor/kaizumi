@@ -30,6 +30,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install pytest
+          pip install "ruff==0.17.7"
+
+      - name: Lint for undefined names (Ruff F821/F822, see pyproject.toml)
+        run: |
+          ruff check .
 
       - name: Syntax and bytecode compile check
         run: |

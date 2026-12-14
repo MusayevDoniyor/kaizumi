@@ -69,6 +69,13 @@ vision = [
 test = [
     "pytest>=8.0.0",
 ]
+dev = [
+    "ruff==0.17.7",
+]
 
 [project.scripts]
 kaizumi = "main:main"
+
+# Lint gate for undefined names (run: ruff check .). Other rules are not enforced yet.
+[tool.ruff.lint]
+select = ["F821", "F822"]

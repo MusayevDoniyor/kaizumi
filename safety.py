@@ -252,10 +252,28 @@ def redeem_confirmation_token(name: str, args: dict | None, token: str) -> bool:
     return True
 
 
+def _code_helper_action(args: dict, action: str) -> str:
+    """code_helper turns action 'auto' (its default) into a concrete intent at
+    run time; resolve it the same way so 'auto' cannot hide 'run' or 'build'."""
+    if action not in ("", "auto"):
+        return action
+    try:
+        from actions.code_helper import _detect_intent
+        return _detect_intent(
+            str(args.get("description", "")).strip(),
+            str(args.get("file_path", "")).strip(),
+            str(args.get("code", "")).strip(),
+        )
+    except Exception:
+        return "run"  # fail closed: treat an unresolvable intent as the riskiest one
+
+
 def classify(name: str, args: dict | None) -> Risk:
     """Return the risk level for a concrete tool call (name + args)."""
     args = args or {}
     action = str(args.get("action", "")).lower().strip()
+    if name == "code_helper":
+        action = _code_helper_action(args, action)
     overrides = _ACTION_RISK.get(name)
     if overrides is not None:
         risk = overrides.get(action, overrides.get(None))
@@ -283,6 +301,8 @@ def describe(name: str, args: dict | None) -> str:
     """Short human-readable description of what an action will do."""
     args = args or {}
     action = str(args.get("action", "")).lower().strip()
+    if name == "code_helper":
+        action = _code_helper_action(args, action)
 
     if name == "file_controller":
         target = args.get("name") or args.get("path") or "item"
