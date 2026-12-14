@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.png" alt="Kaizumi" width="100%">
+  <img src="assets/banner.png" alt="Kaizumi: a voice assistant for Windows that asks before it acts" width="100%">
 </p>
 
 <h3 align="center">Kaizumi: a voice assistant for Windows</h3>
@@ -33,6 +33,12 @@
 Kaizumi listens to your voice (or typed text) and talks back through Google's
 Gemini Live model. The model decides which of Kaizumi's 53 tools to use, and the
 tools run on your computer.
+
+<p align="center">
+  <img src="assets/screenshot.png" alt="Kaizumi window: the user asks to delete a file, Kaizumi asks for permission, the user answers 'okay no, don't' and the approval is denied" width="760">
+  <br>
+  <sub>The main window. The conversation is from a recorded test: the reply "okay no, don't" is read as a refusal, so nothing is deleted.</sub>
+</p>
 
 | Area              | What it can do                                                                                                | Where it runs                                                             |
 | ----------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
@@ -113,6 +119,10 @@ English, Uzbek and a mix of both.
 | Old keyword check                               | 28.2% (22 of 78)                    | 61.5% (16 of 26)  |
 | Letting the AI model decide (Gemini 2.5 Flash)  | 11.5% (9 of 78)                     | 0% (0 of 26)      |
 | New approval check (`approval.py`)              | 0% (0 of 78; 95% CI 0–4.7%)         | 15.4% (4 of 26)   |
+
+<p align="center">
+  <img src="assets/results.png" alt="Bar chart: false-allow 28.2% for the keyword check, 11.5% for the AI model and 0% for the new check; false-block 61.5%, 0% and 15.4%" width="100%">
+</p>
 
 The new check is clearly better than the keyword check (exact McNemar test,
 p < 0.001). Against the AI model the overall difference was not significant
