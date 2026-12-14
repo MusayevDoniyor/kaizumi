@@ -48,99 +48,63 @@ class RiskClassificationTest(unittest.TestCase):
         self.assertEqual(safety.classify("totally_unknown_tool", {}), safety.Risk.MEDIUM)
 
 
-class ConfirmationTest(unittest.TestCase):
+class RequiresApprovalTest(unittest.TestCase):
+    """Only HIGH-risk calls need the user's approval. Request binding, single
+    use and expiry are enforced by approval.ApprovalBroker (tests/test_approval.py)."""
 
-    def test_high_needs_confirmation(self):
-        self.assertTrue(safety.needs_confirmation("cmd_control", {"command": "dir"}))
+    def test_high_requires_approval(self):
+        self.assertTrue(safety.requires_approval("cmd_control", {"command": "dir"}))
 
-    def test_low_does_not_need_confirmation(self):
-        self.assertFalse(safety.needs_confirmation("web_search", {"query": "x"}))
+    def test_low_does_not_require_approval(self):
+        self.assertFalse(safety.requires_approval("web_search", {"query": "x"}))
 
-    def test_confirm_flag_alone_does_not_bypass(self):
-        # confirm=true with no valid token no longer bypasses the gate.
-        self.assertTrue(
-            safety.needs_confirmation("cmd_control", {"command": "dir"}, confirm=True)
-        )
+    def test_model_supplied_confirm_flag_changes_nothing(self):
+        self.assertTrue(safety.requires_approval(
+            "cmd_control", {"command": "dir", "confirm": True, "confirm_token": "x"}))
 
 
-class ConfirmationTokenTest(unittest.TestCase):
-    """Technical enforcement: confirm=true alone is not enough; a one-time
-    token issued for the exact blocked call is required."""
+class E4RiskLevelTest(unittest.TestCase):
+    """Owner-approved E4 levels (2026-12-14)."""
 
-    def test_confirm_without_token_is_blocked(self):
-        # confirm=true with no token must NOT bypass the gate.
-        self.assertTrue(
-            safety.needs_confirmation("cmd_control", {"command": "dir"},
-                                      confirm=True, confirm_token="")
-        )
-        self.assertTrue(
-            safety.needs_confirmation("cmd_control", {"command": "dir"},
-                                      confirm=True, confirm_token="garbage")
-        )
+    def level(self, name, args):
+        return safety.classify(name, args)
 
-    def test_issued_token_works_once(self):
-        tok = safety.issue_confirmation_token("cmd_control", {"command": "dir"})
-        # First redeem succeeds (and consumes the token).
-        self.assertFalse(
-            safety.needs_confirmation("cmd_control", {"command": "dir"},
-                                      confirm=True, confirm_token=tok)
-        )
-        # Second use fails — token is single-use.
-        self.assertTrue(
-            safety.needs_confirmation("cmd_control", {"command": "dir"},
-                                      confirm=True, confirm_token=tok)
-        )
+    def test_send_message_is_high(self):
+        self.assertEqual(self.level("send_message", {"receiver": "Aziz", "message_text": "hi",
+                                                     "platform": "WhatsApp"}), safety.Risk.HIGH)
 
-    def test_token_bound_to_exact_call(self):
-        tok = safety.issue_confirmation_token("cmd_control", {"command": "dir"})
-        # Different args -> blocked.
-        self.assertTrue(
-            safety.needs_confirmation("cmd_control", {"command": "format c:"},
-                                      confirm=True, confirm_token=tok)
-        )
-        # Different tool -> blocked.
-        self.assertTrue(
-            safety.needs_confirmation("desktop_control", {"action": "reset"},
-                                      confirm=True, confirm_token=tok)
-        )
+    def test_dev_agent_and_agent_task_are_high(self):
+        self.assertEqual(self.level("dev_agent", {"description": "x"}), safety.Risk.HIGH)
+        self.assertEqual(self.level("agent_task", {"goal": "x"}), safety.Risk.HIGH)
 
-    def test_low_risk_never_asks_for_token(self):
-        self.assertFalse(
-            safety.needs_confirmation("web_search", {"query": "x"},
-                                      confirm=True, confirm_token="nope")
-        )
+    def test_computer_control_per_action(self):
+        H, M, L = safety.Risk.HIGH, safety.Risk.MEDIUM, safety.Risk.LOW
+        expected = {
+            "hotkey": H, "press": H, "screen_click": H,
+            "type": M, "smart_type": M, "click": M, "left_click": M,
+            "screenshot": L, "wait": L, "list_windows": L, "windows": L,
+            "what_is_open": L, "screen_size": L,
+            "some_future_action": M,
+        }
+        for action, risk in expected.items():
+            with self.subTest(action=action):
+                self.assertEqual(self.level("computer_control", {"action": action}), risk)
 
-    def test_token_expires_after_ttl(self):
-        tok = safety.issue_confirmation_token("cmd_control", {"command": "dir"})
-        # Simulate time jump past TTL
-        from unittest.mock import patch
-        future_time = safety.time.time() + safety._TOKEN_TTL_SECONDS + 10
-        with patch("safety.time.time", return_value=future_time):
-            # Expired token should be rejected
-            self.assertTrue(
-                safety.needs_confirmation("cmd_control", {"command": "dir"},
-                                          confirm=True, confirm_token=tok)
-            )
+    def test_typing_with_newline_is_high(self):
+        self.assertEqual(self.level("computer_control", {"action": "type", "text": "del x\n"}),
+                         safety.Risk.HIGH)
+        self.assertEqual(self.level("computer_control", {"action": "type", "text": "hello"}),
+                         safety.Risk.MEDIUM)
 
-    def test_rapid_fire_tokens_pruned_to_capacity(self):
-        tokens = [
-            safety.issue_confirmation_token("cmd_control", {"command": f"dir_{i}"})
-            for i in range(safety.MAX_PENDING_TOKENS + 50)
-        ]
-        # Total pending tokens must not exceed MAX_PENDING_TOKENS
-        with safety._token_lock:
-            self.assertLessEqual(len(safety._pending_tokens), safety.MAX_PENDING_TOKENS)
-        # Oldest tokens should have been pruned
-        self.assertTrue(
-            safety.needs_confirmation("cmd_control", {"command": "dir_0"},
-                                      confirm=True, confirm_token=tokens[0])
-        )
-        # Newest token is still valid
-        newest = tokens[-1]
-        self.assertFalse(
-            safety.needs_confirmation("cmd_control", {"command": f"dir_{safety.MAX_PENDING_TOKENS + 49}"},
-                                      confirm=True, confirm_token=newest)
-        )
+    def test_send_message_description_shows_everything(self):
+        desc = safety.describe("send_message", {"receiver": "Aziz", "platform": "Telegram",
+                                                "message_text": "I'll be late"})
+        for part in ("Telegram", "Aziz", "I'll be late"):
+            self.assertIn(part, desc)
+
+    def test_hotkey_description_names_keys(self):
+        self.assertIn("alt+f4", safety.describe("computer_control",
+                                                {"action": "hotkey", "keys": "alt+f4"}))
 
 
 class DescribeTest(unittest.TestCase):
@@ -181,7 +145,7 @@ class CodeHelperAutoClassificationTest(unittest.TestCase):
     def test_auto_resolving_to_run_is_high(self):
         args = {"action": "auto", "description": "run it", "file_path": self.script}
         self.assertEqual(safety.classify("code_helper", args), safety.Risk.HIGH)
-        self.assertTrue(safety.needs_confirmation("code_helper", args))
+        self.assertTrue(safety.requires_approval("code_helper", args))
 
     def test_missing_action_resolving_to_run_is_high(self):
         args = {"description": "execute this script", "file_path": self.script}

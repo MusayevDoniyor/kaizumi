@@ -91,12 +91,13 @@ class TypedCommandTest(unittest.TestCase):
         self.live._on_text_command("open notepad")
         self.assertTrue(self.session.received.wait(2), "typed text never reached the session")
         self.assertEqual(self.session.sent, [{"text": "open notepad"}])
-        self.assertFalse(self.live._human_confirmed)
 
-    def test_typed_affirmative_marks_human_confirmation(self):
+    def test_typed_reply_answers_pending_question(self):
+        self.live.approvals.check("live", "cmd_control", {"command": "dir"}, "run dir")
+        self.live.approvals.mark_asked("live")
         self.live._on_text_command("yes, go ahead")
         self.assertTrue(self.session.received.wait(2))
-        self.assertTrue(self.live._human_confirmed)
+        self.assertEqual(self.live.approvals.pending("live").replies, ["yes, go ahead"])
 
 
 class VoiceTurnTest(unittest.TestCase):
@@ -130,7 +131,6 @@ class VoiceTurnTest(unittest.TestCase):
 
         ui.write_log.assert_any_call("You: yes please")
         ui.write_log.assert_any_call("Kaizumi: Sure.")
-        self.assertTrue(live._human_confirmed)
         self.assertEqual(live._rolling_parts, ["User: yes please\nKaizumi: Sure.\n"])
 
 

@@ -44,9 +44,10 @@ Kaizumi employs defense-in-depth mechanisms designed to safeguard your local mac
 1. **Centralized Risk Model (`safety.py`):**
    - Every tool is categorized as `LOW`, `MEDIUM`, or `HIGH` risk.
    - High-risk operations (e.g., shell command execution, file deletion, process termination) cannot execute autonomously. They require explicit, out-of-band human confirmation.
-2. **Cryptographic Confirmation Tokens:**
-   - When a high-risk action is proposed, Kaizumi generates a single-use, unforgeable token (`confirm_token`) bound strictly to that specific action and argument set.
-   - Replays or forged approvals are rejected immediately.
+2. **Answer-Bound Approval (`approval.py`):**
+   - When a high-risk action is proposed, Kaizumi records a pending request bound to that exact tool and argument set and to the channel it came from (local voice/typed, or Telegram).
+   - The action runs only after the user's own reply, given after the question and within 120 seconds, is interpreted as a clear yes. "No", hedges, questions and conditional answers do not run it. Each approval is single-use, and a newer question replaces an older one.
+   - The model has no parameter it can set to approve an action itself.
 3. **SSRF Guard (`actions/document_qa.py`):**
    - URL fetching tools resolve DNS before connection and block private IP ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`), link-local addresses (`169.254.0.0/16`), IPv6 loopback (`::1`), and cloud metadata services (`metadata.google.internal`).
    - Redirect chains are inspected prior to each network hop.

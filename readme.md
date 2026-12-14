@@ -108,7 +108,7 @@ Kaizumi exposes **53 declarative tool definitions** to the model. Each tool is e
 | :--- | :--- | :--- |
 | 🎙️ **Real-Time Voice** | Bidirectional live speech streaming, low-latency turn-taking, barge-in support, 30+ customizable Gemini voices, wake-word listener (`actions/wake_word.py`). | Cloud LLM + Local Audio |
 | 🖥️ **Windows Automation** | Window management, app launching, typing, mouse control, file organization, media playback, system settings (volume/brightness/lock). | 100% Local |
-| 🔒 **Safety & Risk Gate** | Centralized risk evaluation (`safety.py`). Destructive actions require explicit verbal consent bound to a single-use token (`confirm_token`). | 100% Local |
+| 🔒 **Safety & Risk Gate** | Centralized risk evaluation (`safety.py`). Destructive actions run only after the user's own clear "yes", bound to that exact action and channel (`approval.py`). | 100% Local |
 | 👁️ **Visual Awareness** | Screen capture understanding, active window inspection, webcam vision, privacy face blur, gesture recognition, and local arcade games. | Local CV + Cloud VLM |
 | 🧠 **Persistent Memory** | Episodic memory (`memory/memory.py`) extracting preferences, user details, and plans across restarts with TTL expiration and automatic secret redaction. | 100% Local |
 | 🛡️ **Guardian Telemetry** | Background watchdog monitoring battery level, RAM consumption, CPU spikes, disk space, and temperatures with spoken alerts. | 100% Local |
@@ -180,9 +180,9 @@ Because Kaizumi possesses desktop and command execution privileges, security is 
    - **`Risk.HIGH`:** Irreversible or destructive operations (deleting files, running arbitrary shell commands, killing system processes, rebooting).
 2. **Out-of-Band Human Verbal Consent:**
    - The LLM is technically barred from executing `Risk.HIGH` tools autonomously.
-   - When a high-risk action is invoked, the engine generates an ephemeral, unguessable cryptographic token (`confirm_token`).
-   - The engine halts execution, explains what it intends to do, and waits for the human user to explicitly say "yes", "confirm", or "proceed". Replay attacks or forged approval tokens are rejected immediately.
-   - **Multi-Pending Request Isolation:** Approval is strictly scoped to a single action. If multiple actions are queued, approving Action A immediately consumes the human approval flag; Action B remains blocked and requires its own explicit consent.
+   - When a high-risk action is invoked, the engine records a pending request bound to the exact tool, arguments and channel (local voice/typed or Telegram), and the assistant asks "May I ...?".
+   - The user's own reply decides (`approval.py`): only a clear, unconditional yes given after the question and within 120 seconds runs the action. Negations ("okay, no"), hedges, questions and conditional answers do not.
+   - **Request Isolation:** each approval is single-use, and a newer question replaces an older one, so a "yes" only ever applies to the latest question.
 3. **Pre-Hop SSRF Protection:**
    - The document and web QA engine resolves target hostnames before sending requests.
    - Requests targeting private subnets (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`), link-local IPs (`169.254.0.0/16`), IPv6 loopbacks (`::1`), or cloud metadata endpoints (`metadata.google.internal`) are blocked.
@@ -241,7 +241,7 @@ Continuous integration is enforced via [GitHub Actions](.github/workflows/ci.yml
 ## 🗺️ Roadmap
 
 - [x] Bidirectional real-time Gemini Live WebSocket streaming.
-- [x] Hardened human-consent security gate (`confirm_token` with TTL and burst pruning).
+- [x] Human-consent gate bound to the user's own answer, the exact action, the channel and a 120 s expiry (`approval.py`).
 - [x] Decoupled audio hardware failure recovery (graceful degradation to text mode).
 - [x] Automated GitHub Actions CI across multiple Python versions.
 - [ ] **Dedicated Visual Confirmation Dialog:** Out-of-context desktop approval modal to isolate confirmation from LLM context.

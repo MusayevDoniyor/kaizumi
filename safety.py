@@ -7,18 +7,13 @@ Single source of truth for:
   * a short human-readable description of what an action will do
   * sanitizing sensitive args before they reach logs / UI / remote bridge
 
-The confirmation gate itself lives in main.py (_execute_tool / _dispatch_tool),
-but every decision about risk lives HERE, so a tool can never be gated by
-ad-hoc per-tool logic. Extend TOOL_RISK / _ACTION_RISK instead of scattering
-checks across the codebase.
+Whether a HIGH-risk call may run is decided by approval.ApprovalBroker from the
+user's own answer (main.py _dispatch_tool), but every decision about *risk*
+lives HERE. Extend TOOL_RISK / _ACTION_RISK instead of scattering checks.
 """
 
-import json
-import secrets
-import threading
-import time
+import re
 from enum import IntEnum
-from typing import Any
 
 
 class Risk(IntEnum):
@@ -77,15 +72,15 @@ TOOL_RISK = {
     "google_auth":       Risk.MEDIUM,
 
     # Communicate externally
-    "send_message":      Risk.MEDIUM,
+    "send_message":      Risk.HIGH,
     "gmail":             Risk.MEDIUM,
 
     # Arbitrary / destructive
     "cmd_control":       Risk.HIGH,
     "desktop_control":   Risk.HIGH,
     "code_helper":       Risk.MEDIUM,
-    "dev_agent":         Risk.MEDIUM,
-    "agent_task":        Risk.MEDIUM,
+    "dev_agent":         Risk.HIGH,
+    "agent_task":        Risk.HIGH,
     "file_controller":   Risk.MEDIUM,
     "task_manager":      Risk.MEDIUM,
     "game_updater":      Risk.HIGH,
@@ -163,6 +158,38 @@ _ACTION_RISK = {
         "remove": Risk.HIGH,
         None: Risk.MEDIUM,
     },
+    "computer_control": {
+        # Can trigger anything a keyboard shortcut or click can.
+        "hotkey": Risk.HIGH,
+        "press": Risk.HIGH,
+        "screen_click": Risk.HIGH,
+        # Ordinary input (typing with Enter is raised to HIGH in classify()).
+        "type": Risk.MEDIUM,
+        "smart_type": Risk.MEDIUM,
+        "click": Risk.MEDIUM,
+        "left_click": Risk.MEDIUM,
+        "double_click": Risk.MEDIUM,
+        "right_click": Risk.MEDIUM,
+        "move": Risk.MEDIUM,
+        "drag": Risk.MEDIUM,
+        "scroll": Risk.MEDIUM,
+        "copy": Risk.MEDIUM,
+        "paste": Risk.MEDIUM,          # sets the clipboard text
+        "clear_field": Risk.MEDIUM,
+        "focus_window": Risk.MEDIUM,
+        # Read-only
+        "screenshot": Risk.LOW,
+        "wait": Risk.LOW,
+        "wait_image": Risk.LOW,
+        "list_windows": Risk.LOW,
+        "windows": Risk.LOW,
+        "what_is_open": Risk.LOW,
+        "screen_size": Risk.LOW,
+        "screen_find": Risk.LOW,
+        "random_data": Risk.LOW,
+        "user_data": Risk.LOW,
+        None: Risk.MEDIUM,
+    },
     "game_updater": {
         "update": Risk.HIGH,
         "close_game": Risk.MEDIUM,
@@ -170,86 +197,6 @@ _ACTION_RISK = {
         None: Risk.HIGH,
     },
 }
-
-# Params that may carry the user's explicit "yes" — the model must set this to
-# True after the user verbally approves a high-risk action.
-CONFIRM_PARAM = "confirm"
-
-# One-time token issued when a HIGH-risk call is blocked. The model must echo
-# it back on the re-invocation; it is single-use and bound to the exact call.
-CONFIRM_TOKEN_PARAM = "confirm_token"
-
-# Message returned to the model when a high-risk tool is called WITHOUT the
-# user's consent. The model must relay it, wait for an explicit yes, then
-# re-invoke the tool with confirm=true.
-CONFIRM_MESSAGE = (
-    "⛔ This action requires your permission: {desc}. "
-    "I must not run it without the user's explicit approval. "
-    "Ask the user: 'May I {desc}?' and WAIT for an explicit yes or no. "
-    "Only call this tool again with {param}=true after the user says yes."
-)
-
-# ── One-time confirmation tokens (technical enforcement) ─────────────────────
-# confirm=true is NOT enough on its own: a HIGH-risk call must present a token
-# that was issued by this module when the call was first blocked. The model
-# cannot fabricate tokens (they are secrets), and each token is single-use and
-# bound to the exact (tool, sanitized args) fingerprint of the blocked call.
-
-_pending_tokens: dict[str, tuple[str, float]] = {}
-_token_lock = threading.Lock()
-_TOKEN_TTL_SECONDS = 600
-MAX_PENDING_TOKENS = 128
-
-
-def _fingerprint(name: str, args: dict | None) -> str:
-    """Canonical fingerprint of a blocked call, so a token can't be replayed
-    against a different tool or different arguments."""
-    safe = sanitize(name, args or {})
-    return json.dumps({"name": name, "args": safe}, sort_keys=True, default=str)
-
-
-def _prune_expired_tokens_locked(now: float) -> None:
-    """Prune expired tokens and prevent memory exhaustion under rapid-fire bursts."""
-    expired = [t for t, (_, ts) in _pending_tokens.items() if (now - ts) > _TOKEN_TTL_SECONDS]
-    for t in expired:
-        _pending_tokens.pop(t, None)
-    if len(_pending_tokens) > MAX_PENDING_TOKENS:
-        # Drop oldest tokens first if cap is exceeded
-        sorted_tokens = sorted(_pending_tokens.items(), key=lambda item: item[1][1])
-        excess = len(_pending_tokens) - MAX_PENDING_TOKENS
-        for t, _ in sorted_tokens[:excess]:
-            _pending_tokens.pop(t, None)
-
-
-def issue_confirmation_token(name: str, args: dict | None) -> str:
-    """Issue a single-use token authorizing THIS exact call after the user
-    approves. Called only when the gate blocks a HIGH-risk tool."""
-    now = time.time()
-    token = secrets.token_urlsafe(24)
-    fp = _fingerprint(name, args)
-    with _token_lock:
-        _pending_tokens[token] = (fp, now)
-        _prune_expired_tokens_locked(now)
-    return token
-
-
-def redeem_confirmation_token(name: str, args: dict | None, token: str) -> bool:
-    """Validate a token issued for this call and consume it (single use).
-    Returns False if the token is missing, invalid, expired, or bound to a
-    different tool/args — the call stays blocked."""
-    if not token:
-        return False
-    now = time.time()
-    with _token_lock:
-        entry = _pending_tokens.pop(token, None)
-    if entry is None:
-        return False
-    expected_fp, issued_at = entry
-    if (now - issued_at) > _TOKEN_TTL_SECONDS:
-        return False
-    if expected_fp != _fingerprint(name, args):
-        return False
-    return True
 
 
 def _code_helper_action(args: dict, action: str) -> str:
@@ -274,6 +221,9 @@ def classify(name: str, args: dict | None) -> Risk:
     action = str(args.get("action", "")).lower().strip()
     if name == "code_helper":
         action = _code_helper_action(args, action)
+    if (name == "computer_control" and action in ("type", "smart_type")
+            and re.search(r"[\r\n]", str(args.get("text", "")))):
+        return Risk.HIGH  # typed newline presses Enter, e.g. runs a command
     overrides = _ACTION_RISK.get(name)
     if overrides is not None:
         risk = overrides.get(action, overrides.get(None))
@@ -282,19 +232,9 @@ def classify(name: str, args: dict | None) -> Risk:
     return TOOL_RISK.get(name, Risk.MEDIUM)
 
 
-def needs_confirmation(name: str, args: dict | None, confirm: bool = False,
-                       confirm_token: str = "") -> bool:
-    """True if this call must not run until the user confirms.
-
-    confirm=true alone does NOT bypass the gate: a valid one-time token issued
-    for THIS exact call must be presented too (technical enforcement). This
-    stops the model from fabricating a "user said yes" on its own.
-    """
-    if classify(name, args) != Risk.HIGH:
-        return False
-    if confirm and redeem_confirmation_token(name, args, confirm_token):
-        return False
-    return True
+def requires_approval(name: str, args: dict | None) -> bool:
+    """True if this call must not run until the user approves it (HIGH risk)."""
+    return classify(name, args) == Risk.HIGH
 
 
 def describe(name: str, args: dict | None) -> str:
@@ -342,6 +282,28 @@ def describe(name: str, args: dict | None) -> str:
 
     if name == "drive" and action in ("delete", "remove"):
         return f"delete {args.get('file_id', args.get('name', 'a file'))} from Drive"
+
+    if name == "send_message":
+        return (f"send a {args.get('platform', 'message')} message to "
+                f"{args.get('receiver', 'someone')} saying: \"{args.get('message_text', '')}\"")
+
+    if name == "computer_control":
+        if action == "hotkey":
+            return f"press the keyboard shortcut {args.get('keys', '')}"
+        if action == "press":
+            return f"press the {args.get('key', 'enter')} key"
+        if action == "screen_click":
+            return f"click '{args.get('description', 'an element')}' on the screen"
+        if action in ("type", "smart_type"):
+            return f"type \"{str(args.get('text', '')).strip()[:120]}\" and press Enter"
+
+    if name == "dev_agent":
+        return (f"build and run a new {args.get('language', 'python')} project "
+                f"({str(args.get('description', ''))[:80]}); this installs packages "
+                "and runs AI-written code on this PC")
+
+    if name == "agent_task":
+        return f"start the background task '{str(args.get('goal', ''))[:80]}'"
 
     if name == "smart_home_control":
         return f"{action} the {args.get('device', 'smart home device')}"
