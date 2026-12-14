@@ -97,42 +97,136 @@ def _dist(a, b):
     return math.hypot(a.x - b.x, a.y - b.y)
 
 
+# (tip, middle joint) for index, middle, ring and pinky.
+_FINGER_JOINTS = ((8, 6), (12, 10), (16, 14), (20, 18))
+
+
+def _hand_size(hand) -> float:
+    """Wrist to middle-finger base. Used as the unit of length, so thresholds do
+    not depend on how far the hand is from the camera."""
+    return max(_dist(hand[HAND_WRIST], hand[9]), 1e-6)
+
+
+def _finger_states(hand) -> tuple:
+    """(thumb, index, middle, ring, pinky) extended flags.
+
+    Distance based, so it works for left and right hands and any hand rotation:
+    a straight finger's tip is farther from the wrist than its middle joint, and an
+    extended thumb's tip is farther from the pinky base than its own IP joint."""
+    wrist = hand[HAND_WRIST]
+    fingers = tuple(_dist(hand[tip], wrist) > _dist(hand[pip], wrist) * 1.1
+                    for tip, pip in _FINGER_JOINTS)
+    thumb = _dist(hand[HAND_THUMB_TIP], hand[17]) > _dist(hand[HAND_THUMB_IP], hand[17]) * 1.05
+    return (thumb,) + fingers
+
+
 def _finger_count(hand) -> int:
     """Counts extended fingers for a MediaPipe hand landmark list."""
     if not hand:
         return 0
-    tips = [8, 12, 16, 20]
-    mcp  = [5, 9, 13, 17]
-    count = 0
-    for tip, base in zip(tips, mcp):
-        if hand[tip].y < hand[base].y:
-            count += 1
-    # thumb: compare thumb tip x vs pinky MCP x on the same hand
-    if hand[4].x < hand[17].x:
-        count += 1
-    return count
+    return sum(_finger_states(hand))
 
 
-def _gesture_name(fingers: int, pinch: bool, point: bool) -> str:
-    if pinch and fingers <= 1:
+def _is_pinch(hand) -> bool:
+    """Thumb tip touching index tip, relative to hand size."""
+    return _dist(hand[HAND_THUMB_TIP], hand[HAND_INDEX_TIP]) < 0.35 * _hand_size(hand)
+
+
+def _classify_hand(hand) -> str:
+    return _gesture_name(_finger_states(hand), _is_pinch(hand),
+                         hand[HAND_INDEX_TIP].y < hand[HAND_WRIST].y)
+
+
+def _gesture_name(states: tuple, pinch: bool, index_up: bool) -> str:
+    """Name for (thumb, index, middle, ring, pinky) extended flags. The names are
+    the ones vision/arcade.py reacts to."""
+    thumb, index, middle, ring, pinky = states
+    fingers = sum(states)
+    others = middle or ring or pinky
+    if pinch and not others:
         return "pinch / grab"
     if fingers == 0:
         return "fist"
     if fingers == 5:
         return "open hand"
-    if fingers == 1 and point:
-        return "pointing"
-    if fingers == 1:
-        return "one finger (index)"
-    if fingers == 2 and not point:
+    if index and not others:
+        return "pointing" if index_up else "one finger (index)"
+    if thumb and fingers == 1:
+        return "thumb up"
+    if index and middle and not (ring or pinky):
         return "peace sign"
     if fingers == 2:
         return "two fingers"
     if fingers == 3:
         return "three fingers"
-    if fingers == 4:
-        return "four fingers"
-    return f"{fingers} fingers"
+    return "four fingers"
+
+
+class _Stabilizer:
+    """Reports a label only after it is seen in `frames` consecutive frames, so a
+    single misread frame never reaches the user or a game."""
+
+    def __init__(self, frames: int = 4):
+        self.frames = frames
+        self._candidate = None
+        self._count = 0
+        self.stable = None
+
+    def update(self, label):
+        if label == self._candidate:
+            self._count += 1
+        else:
+            self._candidate, self._count = label, 1
+        if self._count >= self.frames:
+            self.stable = label
+        return self.stable
+
+    def reset(self):
+        self._candidate, self._count, self.stable = None, 0, None
+
+
+class _AirMouse:
+    """Maps the index fingertip to the screen with smoothing, and turns a pinch
+    into exactly one click."""
+
+    MARGIN = 0.15        # the central 70% of the camera frame covers the whole screen
+    SMOOTHING = 0.35     # 0..1, higher follows the finger faster
+    CLICK_GAP_S = 0.4
+
+    def __init__(self):
+        self._x = self._y = None
+        self._pinched = False
+        self._last_click = float("-inf")
+
+    def position(self, x_norm: float, y_norm: float, width: int, height: int):
+        def scale(v):
+            return min(1.0, max(0.0, (v - self.MARGIN) / (1 - 2 * self.MARGIN)))
+        tx = scale(1.0 - x_norm) * (width - 1)   # the camera is mirrored
+        ty = scale(y_norm) * (height - 1)
+        if self._x is None:
+            self._x, self._y = tx, ty
+        else:
+            self._x += (tx - self._x) * self.SMOOTHING
+            self._y += (ty - self._y) * self.SMOOTHING
+        return int(round(self._x)), int(round(self._y))
+
+    def click(self, pinch: bool, now: float) -> bool:
+        """True once when a pinch starts (not on every frame it is held)."""
+        fire = pinch and not self._pinched and now - self._last_click >= self.CLICK_GAP_S
+        self._pinched = pinch
+        if fire:
+            self._last_click = now
+        return fire
+
+    def reset(self):
+        self._x = self._y = None
+        self._pinched = False
+
+
+def _volume_percent(hand) -> int:
+    """Thumb–index spread relative to hand size, mapped to 0..100."""
+    r = _dist(hand[HAND_THUMB_TIP], hand[HAND_INDEX_TIP]) / _hand_size(hand)
+    return int(round(max(0.0, min(1.0, (r - 0.25) / (1.2 - 0.25))) * 100))
 
 
 class VisionService:
@@ -153,6 +247,11 @@ class VisionService:
         self._faces     = None
         self._prev_gray = None
         self._ready     = threading.Event()
+        self._gesture   = _Stabilizer()
+        self._announced = None
+        self._mouse     = _AirMouse()
+        self._volume    = None
+        self._volume_ts = 0.0
         self._object_detector = ObjectDetector(
             DetectorConfig(model_path=MODELS_DIR / "yolo11n.pt")
         )
@@ -335,49 +434,46 @@ class VisionService:
 
     def _handle_gesture(self, hands):
         if not hands:
+            self._gesture.reset()
+            self._announced = None
             return
         hand = hands[0]
-        fingers = _finger_count(hand)
-        thumb = hand[HAND_THUMB_TIP]
-        idx   = hand[HAND_INDEX_TIP]
-        pinch = _dist(thumb, idx) < 0.07
-        point = not pinch and fingers == 1 and hand[HAND_INDEX_TIP].y < hand[HAND_WRIST].y
-        name  = _gesture_name(fingers, pinch, point)
-        self._tell(f"Gesture detected: {name}.", cooldown=2.0)
+        name = self._gesture.update(_classify_hand(hand))
+        if name is None:
+            return
+        if name != self._announced:          # announce changes, not every frame
+            self._announced = name
+            self._tell(f"Gesture detected: {name}.", cooldown=0.5)
         if self._player and hasattr(self._player, "set_arcade_signal"):
-            self._player.set_arcade_signal(name, idx.x)
+            self._player.set_arcade_signal(name, hand[HAND_INDEX_TIP].x)
 
     def _handle_air_mouse(self, hands):
         pyautogui = _get_pyautogui()
         if not hands or pyautogui is None:
+            self._mouse.reset()
             return
         hand = hands[0]
-        idx = hand[HAND_INDEX_TIP]
+        pinch = _is_pinch(hand)
         scr_w, scr_h = pyautogui.size()
-        # Kamera mirror ko'rgani uchun x ni teskari qilish:
-        # barmoq chapga yursa kursor ham chapga yurishi kerak.
-        x = int((1.0 - idx.x) * scr_w)
-        y = int(idx.y * scr_h)
         try:
-            pyautogui.moveTo(x, y, duration=0.05)
+            if not pinch:                    # hold the cursor still while clicking
+                x, y = self._mouse.position(hand[HAND_INDEX_TIP].x, hand[HAND_INDEX_TIP].y,
+                                            scr_w, scr_h)
+                pyautogui.moveTo(x, y)
+            if self._mouse.click(pinch, time.time()):
+                pyautogui.click()
+                self._tell("Click.", cooldown=0.3)
         except Exception:
             pass
-        thumb = hand[HAND_THUMB_TIP]
-        if _dist(thumb, idx) < 0.06:
-            try:
-                pyautogui.click()
-            except Exception:
-                pass
-            self._tell("Click.", cooldown=1.0)
 
     def _handle_volume(self, hands):
         if not hands:
             return
-        hand = hands[0]
-        thumb = hand[HAND_THUMB_TIP]
-        idx   = hand[HAND_INDEX_TIP]
-        d = _dist(thumb, idx)
-        pct = int(max(0, min(100, (1 - d / 0.4) * 100)))
+        pct = _volume_percent(hands[0])
+        now = time.time()
+        if self._volume is not None and (abs(pct - self._volume) < 3 or now - self._volume_ts < 0.15):
+            return
+        self._volume, self._volume_ts = pct, now
         try:
             from actions.computer_settings import volume_set
             volume_set(pct)
