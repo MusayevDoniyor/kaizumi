@@ -35,6 +35,7 @@ from memory.memory_manager import (
 )
 from agent.resilience import ToolResult, run_sync_tool
 from agent.loop_guard import LoopGuard
+from approval import ApprovalBroker
 
 # Heavy action modules are imported lazily on-demand in _build_tool_handlers()
 # to keep startup instantaneous (<0.5s) and prevent unused heavy ML modules from hogging memory.
@@ -1307,28 +1308,17 @@ TOOL_DECLARATIONS = [
     },
 ]
 
-# ── Safety: inject a `confirm` flag into every tool that may be HIGH risk ────
-# The model can pass confirm=true only after the user explicitly approves. The
-# gate in _execute_tool/_dispatch_tool enforces this centrally (see safety.py).
+# ── Safety: optional face check on tools that may be HIGH risk ───────────────
+# Whether a call may run is decided by approval.ApprovalBroker from the user's
+# own answer (see _dispatch_tool); the model has no approval parameter to set.
 for _decl in TOOL_DECLARATIONS:
     _name = _decl.get("name", "")
     if _name in {
         "cmd_control", "desktop_control", "file_controller", "gmail",
-        "task_manager", "code_helper", "game_updater",
+        "task_manager", "code_helper", "game_updater", "dev_agent", "agent_task",
         "computer_settings", "computer_control", "calendar", "drive",
         "smart_home_control", "browser_control", "send_message", "autostart",
     }:
-        _decl.setdefault("parameters", {}).setdefault("properties", {})[
-            "confirm"
-        ] = {"type": "BOOLEAN",
-             "description": ("Must be TRUE only after the user explicitly "
-                             "approves this action.")}
-        _decl.setdefault("parameters", {}).setdefault("properties", {})[
-            "confirm_token"
-        ] = {"type": "STRING",
-             "description": ("One-time token from a blocked response "
-                             "([token: ...]). Copy it exactly when re-invoking "
-                             "after user approval.")}
         _decl.setdefault("parameters", {}).setdefault("properties", {})[
             "face_verify"
         ] = {"type": "BOOLEAN",
@@ -1355,8 +1345,9 @@ class KaizumiLive:
         self._rolling_parts = []
         self._rolling_len   = 0
         self._roll_turns    = 0
-        self._human_confirmed = False
         self.loop_guard     = LoopGuard()
+        self.approvals      = ApprovalBroker()
+        self._agent_plans   = {}
         self._tool_handlers = self._build_tool_handlers()
         self.ui.on_text_command = self._on_text_command
         self.enable_bluetooth = False
@@ -1479,15 +1470,8 @@ class KaizumiLive:
             print(f"[Tray] ⚠️ Could not attach tray: {e}")
             import traceback; traceback.print_exc()
 
-    def _mark_human_confirmed(self):
-        self._human_confirmed = True
-        print("[KAIZUMI] 🛡️ Human confirmation verified out-of-band.")
-
     def _on_text_command(self, text: str):
-        _words = set(re.findall(r"\w+", (text or "").lower()))
-        _affirmative = {"yes", "yeah", "yep", "sure", "ok", "okay", "proceed", "allow", "approve", "ha", "albatta", "evet", "olur"}
-        if _words & _affirmative:
-            self._mark_human_confirmed()
+        self._note_user_input("live", text)
         if not self._loop or not self.session or not self._send_lock:
             return
         async def _send():
@@ -1619,8 +1603,9 @@ class KaizumiLive:
             from agent.task_queue import get_queue, TaskPriority
             priority_map = {"low": TaskPriority.LOW, "normal": TaskPriority.NORMAL, "high": TaskPriority.HIGH}
             priority = priority_map.get(str(args.get("priority", "normal")).lower(), TaskPriority.NORMAL)
-            task_id  = get_queue().submit(goal=args.get("goal", ""), priority=priority, speak=speak)
-            return f"Task started (ID: {task_id})."
+            task_id  = get_queue().submit(goal=args.get("goal", ""), priority=priority, speak=speak,
+                                          plan=args.get("_approved_plan"))
+            return f"Task started with the approved plan (ID: {task_id})."
 
         def _recall(args):
             from memory.memory_manager import search_memory
@@ -1805,47 +1790,47 @@ class KaizumiLive:
             "smart_home_control":  (_smart_home, 30),
         }
 
-    async def _dispatch_tool(self, name: str, args: dict) -> ToolResult:
-        from safety import sanitize as _sanitize
+    async def _dispatch_tool(self, name: str, args: dict, channel: str = "live") -> ToolResult:
+        """Single entry point for every tool call (voice, typed text and Telegram):
+        loop guard -> approval gate -> optional face check -> handler.
+
+        `channel` is where the request came from: "live" (local voice/typed) or
+        "telegram". An approval only counts on the channel that asked for it."""
+        from safety import sanitize as _sanitize, requires_approval, describe
+        args = dict(args or {})
+        for legacy in ("confirm", "confirm_token"):
+            args.pop(legacy, None)  # the user's answer decides, not a model-set flag
+        face_verify = bool(args.pop("face_verify", False))
+
         blocked = self.loop_guard.check(name, args)
         if blocked:
             print(f"[KAIZUMI] 🛑 {name} blocked by loop guard")
             return ToolResult(ok=False, content=blocked, error_kind="loop")
 
-        # ── Safety gate: high-risk actions need explicit user confirmation ──
-        from safety import (
-            needs_confirmation, describe, CONFIRM_MESSAGE,
-            CONFIRM_PARAM, CONFIRM_TOKEN_PARAM, issue_confirmation_token,
-        )
-        confirm = bool(args.pop(CONFIRM_PARAM, False))
-        confirm_token = str(args.pop(CONFIRM_TOKEN_PARAM, ""))
-        face_verify = bool(args.pop("face_verify", False))
-        if needs_confirmation(name, args, confirm=confirm, confirm_token=confirm_token):
-            token = issue_confirmation_token(name, args) if not confirm else ""
-            print(f"[KAIZUMI] ⛔ {name} blocked — confirmation required")
-            self.ui.write_log(f"SECURITY: '{describe(name, args)}' requires your approval.")
-            self._human_confirmed = False
-            return ToolResult(
-                ok=True,
-                content=CONFIRM_MESSAGE.format(desc=describe(name, args),
-                                               param=CONFIRM_PARAM)
-                + (f"\n[token: {token}]" if token else ""),
-                error_kind="confirmation",
-            )
-        # Defense-in-depth: if confirm is asserted, require human verification (fail-closed)
-        if confirm and not getattr(self, "_human_confirmed", False):
-            print(f"[KAIZUMI] ⛔ {name} rejected — no human consent detected.")
-            self.ui.write_log(f"SECURITY: '{name}' blocked — no verbal consent.")
-            return ToolResult(
-                ok=True,
-                content="Action blocked: human user has not verbally approved this yet. Ask the user for permission first.",
-                error_kind="confirmation",
-            )
-        if confirm:
-            self.ui.write_log(f"SECURITY: '{name}' approved by user.")
-        self._human_confirmed = False
+        if requires_approval(name, args):
+            description = describe(name, args)
+            bound_args = args
+            plan_key = None
+            if name == "agent_task":
+                plan_key, plan = await self._agent_plan(channel, args)
+                if plan is None:
+                    return ToolResult(ok=False, content="I couldn't create a plan for this task.",
+                                      error_kind="fatal")
+                description = _describe_plan(str(args.get("goal", "")), plan)
+                bound_args = {**args, "_plan": plan}
+            verdict = self.approvals.check(channel, name, bound_args, description)
+            if verdict.status in ("approved", "denied") and plan_key:
+                plan = self._agent_plans.pop(plan_key, None)
+                if verdict.allowed:
+                    args = {**args, "_approved_plan": plan}
+            if not verdict.allowed:
+                print(f"[KAIZUMI] ⛔ {name} not run — approval {verdict.status}")
+                self.ui.write_log(f"SECURITY: '{description}' — approval {verdict.status}.")
+                return ToolResult(ok=True, content=verdict.message, error_kind="approval")
+            self.ui.write_log(f"SECURITY: '{description}' approved by the user ({channel}).")
 
         if face_verify:
+            from actions.vision_gesture import vision_gesture
             identity = await run_sync_tool(
                 lambda: vision_gesture({"action": "verify_identity"}, player=self.ui),
                 "face_identity_verification",
@@ -1862,9 +1847,32 @@ class KaizumiLive:
         if entry is None:
             return ToolResult(ok=False, content=f"Unknown tool: {name}", error_kind="fatal")
 
-        print(f"[Telegram] 🔧 {name} {_sanitize(name, args)}")
+        print(f"[KAIZUMI] 🔧 ({channel}) {name} {_sanitize(name, args)}")
         fn, timeout = entry
         return await run_sync_tool(lambda: fn(args), name, timeout=timeout)
+
+    async def _agent_plan(self, channel: str, args: dict):
+        """Create (once) and cache the plan an agent_task would run, so the user
+        approves the concrete steps and exactly that plan is executed."""
+        from approval import fingerprint
+        key = (channel, fingerprint("agent_task", args))
+        if key not in self._agent_plans:
+            try:
+                from agent.planner import create_plan
+                plan = await asyncio.to_thread(create_plan, str(args.get("goal", "")))
+            except Exception as e:
+                print(f"[KAIZUMI] ⚠️ agent_task planning failed: {e}")
+                return key, None
+            if not isinstance(plan, dict) or not plan.get("steps"):
+                return key, None
+            self._agent_plans[key] = plan
+        return key, self._agent_plans[key]
+
+    def _note_user_input(self, channel: str, text: str):
+        """Every user utterance/message: a new turn for the loop guard and a
+        possible answer to a pending approval question on that channel."""
+        self.loop_guard.reset()
+        self.approvals.observe(channel, text)
 
     def _build_config(self) -> types.LiveConnectConfig:
         from datetime import datetime
@@ -1926,6 +1934,7 @@ class KaizumiLive:
         )
 
     async def _execute_tool(self, fc) -> types.FunctionResponse:
+        """Live-session tool call: same dispatcher as Telegram, channel "live"."""
         name = fc.name
         args = dict(fc.args or {})
 
@@ -1934,141 +1943,10 @@ class KaizumiLive:
         print(f"[KAIZUMI] 🔧 {name}  {_sanitize(name, args)}")
         self.ui.set_state("THINKING")
 
-        # ── save_memory: sessiz, hızlı, Gemini'ye bildirim yok ───────────────
-        if name == "save_memory":
-            category = args.get("category", "notes")
-            key      = args.get("key", "")
-            value    = args.get("value", "")
-            if key and value:
-                update_memory({category: {key: {"value": value}}})
-                print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
-            if not self.ui.muted:
-                self.ui.set_state("LISTENING")
-            return types.FunctionResponse(
-                id=fc.id, name=name,
-                response={"result": "ok", "silent": True}
-            )
-
-        # ── set_mode / set_mood / set_voice: persist style across sessions ──
-        if name == "set_mode":
-            mode = _normalize_mode(args.get("mode", ""))
-            if not mode:
-                return types.FunctionResponse(
-                    id=fc.id, name=name,
-                    response={"result": ("Invalid mode. Use: normal, girlfriend, "
-                                         "crazy_friend, butler, friend, casual.")}
-                )
-            update_memory({"preferences": {"assistant_mode": {"value": mode}}})
-            self._schedule_session_reload()
-            if not self.ui.muted:
-                self.ui.set_state("LISTENING")
-            return types.FunctionResponse(
-                id=fc.id, name=name,
-                response={"result": f"Mode set to: {mode}."}
-            )
-
-        if name == "set_voice":
-            voice = _normalize_voice(args.get("voice", ""))
-            if not voice:
-                return types.FunctionResponse(
-                    id=fc.id, name=name,
-                    response={"result": ("Invalid voice. Use: "
-                                          + ", ".join(VOICE_NAMES) + ".")}
-                )
-            update_memory({"preferences": {"assistant_voice": {"value": voice}}})
-            self._schedule_session_reload()
-            if not self.ui.muted:
-                self.ui.set_state("LISTENING")
-            return types.FunctionResponse(
-                id=fc.id, name=name,
-                response={"result": f"Voice set to: {voice}."}
-            )
-
-        if name == "set_mood":
-            mood = str(args.get("mood", "")).strip().lower()
-            valid = {"calm", "playful", "romantic", "strict"}
-            if mood not in valid:
-                return types.FunctionResponse(
-                    id=fc.id, name=name,
-                    response={"result": f"Invalid mood '{mood}'. Use: calm, playful, romantic, strict."}
-                )
-            update_memory({"preferences": {"assistant_mood": {"value": mood}}})
-            if not self.ui.muted:
-                self.ui.set_state("LISTENING")
-            return types.FunctionResponse(
-                id=fc.id, name=name,
-                response={"result": f"Mood set to: {mood}."}
-            )
-
-        result = "Done."
-
-        # ── Loop guard: stop identical-arg / ping-pong tool loops in live mode ──
-        blocked = self.loop_guard.check(name, args)
-        if blocked:
-            print(f"[KAIZUMI] 🛑 {name} blocked by loop guard")
-            if not self.ui.muted:
-                self.ui.set_state("LISTENING")
-            return types.FunctionResponse(
-                id=fc.id, name=name,
-                response={"result": blocked}
-            )
-
-        # ── Safety gate: high-risk actions need explicit user confirmation ──
-        from safety import (
-            needs_confirmation, describe, CONFIRM_MESSAGE,
-            CONFIRM_PARAM, CONFIRM_TOKEN_PARAM, issue_confirmation_token, sanitize,
-        )
-        confirm = bool(args.pop(CONFIRM_PARAM, False))
-        confirm_token = str(args.pop(CONFIRM_TOKEN_PARAM, ""))
-        if needs_confirmation(name, args, confirm=confirm, confirm_token=confirm_token):
-            token = issue_confirmation_token(name, args) if not confirm else ""
-            print(f"[KAIZUMI] ⛔ {name} blocked — confirmation required")
-            self.ui.write_log(f"SECURITY: '{describe(name, args)}' requires your approval.")
-            self._human_confirmed = False
-            log_tool(name, args, error="confirmation required")
-            if not self.ui.muted:
-                self.ui.set_state("LISTENING")
-            return types.FunctionResponse(
-                id=fc.id, name=name,
-                response={"result": CONFIRM_MESSAGE.format(
-                    desc=describe(name, args), param=CONFIRM_PARAM)
-                    + (f"\n[token: {token}]" if token else "")}
-            )
-        if confirm and not getattr(self, "_human_confirmed", False):
-            print(f"[KAIZUMI] ⛔ {name} rejected — no human consent detected.")
-            self.ui.write_log(f"SECURITY: '{name}' blocked — no verbal consent.")
-            return types.FunctionResponse(
-                id=fc.id, name=name,
-                response={"result": "Action blocked: human user has not verbally approved this yet. Ask the user for permission first."}
-            )
-        if confirm:
-            self.ui.write_log(f"SECURITY: '{name}' approved by user.")
-        self._human_confirmed = False
-
-
-        try:
-            # Uniform dispatch through the shared handler table so every
-            # declared tool gets a timeout and works in both voice and
-            # Telegram paths.
-            entry = self._tool_handlers.get(name)
-            if entry is not None:
-                handler, timeout = entry
-                from agent.resilience import run_sync_tool
-                r = await run_sync_tool(lambda: handler(args), name, timeout=timeout)
-                result = r.content or f"{name} done."
-            else:
-                result = f"Unknown tool: {name}"
-
-        except Exception as e:
-            result = f"Tool '{name}' failed: {e}"
-            traceback.print_exc()
-            log_tool(name, args, error=e)
-            self.ui.write_log(f"ERR: {name} — {str(e)[:120]}")
-            try:
-                self.speak(f"Sir, {name} hit an error. {str(e)[:80]}")
-            except Exception:
-                pass
-
+        tr = await self._dispatch_tool(name, args, channel="live")
+        result = tr.content or f"{name} done."
+        if not tr.ok and tr.error_kind not in ("loop", "approval"):
+            self.ui.write_log(f"ERR: {name} — {str(result)[:120]}")
 
         if not self.ui.muted:
             self.ui.set_state("LISTENING")
@@ -2076,11 +1954,10 @@ class KaizumiLive:
         log_tool(name, args, result=result)
         print(f"[KAIZUMI] 📤 {name} → {str(result)[:80]}")
 
-        # ── Result: tek cümle söyle, dur ──────────────────────────────────────
-        return types.FunctionResponse(
-            id=fc.id, name=name,
-            response={"result": result}
-        )
+        response = {"result": result}
+        if name == "save_memory" and tr.ok:
+            response["silent"] = True
+        return types.FunctionResponse(id=fc.id, name=name, response=response)
 
     def _schedule(self, args: dict) -> str:
         """In-app timed actions: when they fire, Kaizumi speaks reminders
@@ -2297,7 +2174,7 @@ class KaizumiLive:
                 name = fc.name
                 args = dict(fc.args or {})
                 from safety import sanitize as _sanitize
-                tr = await self._dispatch_tool(name, args)
+                tr = await self._dispatch_tool(name, args, channel="telegram")
                 raw = str(tr.content) if tr.ok else f"error: {tr.content}"
                 if tr.ok and not str(tr.content).strip():
                     raw = f"(tool {name} returned no data)"
@@ -2309,7 +2186,7 @@ class KaizumiLive:
                         name=name, response={"result": result})))
             contents += [
                 gtypes.Content(role="model", parts=model_parts),
-                gtypes.Content(role="tool", parts=tool_parts),
+                gtypes.Content(role="user", parts=tool_parts),  # Gemini accepts only user/model roles
             ]
         if not final:
             if tool_results:
@@ -2415,12 +2292,14 @@ class KaizumiLive:
         tg.send_typing(token, chat)
         placeholder = tg.send_message(token, chat, "⏳ ...") or {}
         msg_id = placeholder.get("message_id")
+        self._note_user_input("telegram", text)
         answer = await self._telegram_run_command(text)
         safe   = tg.html_escape(answer)
         if msg_id:
             tg.edit_message(token, chat, msg_id, safe)
         else:
             tg.send_message(token, chat, safe)
+        self.approvals.mark_asked("telegram")
         self._remember_tg_turn("user", text)
         self._remember_tg_turn("ai", answer)
 
@@ -2458,8 +2337,10 @@ class KaizumiLive:
         if caption:
             transcript = caption
         _edit(f"📝 <i>Eshitildi:</i> {tg.html_escape(transcript[:300])}")
+        self._note_user_input("telegram", transcript)
         answer = await self._telegram_run_command(transcript)
         _edit(tg.html_escape(answer))
+        self.approvals.mark_asked("telegram")
         self._remember_tg_turn("user", transcript)
         self._remember_tg_turn("ai", answer)
 
@@ -2608,11 +2489,15 @@ class KaizumiLive:
                             txt = sc.output_transcription.text.strip()
                             if txt:
                                 out_buf.append(txt)
+                                # Kaizumi is speaking: a pending approval question has been asked.
+                                self.approvals.mark_asked("live")
 
                         if sc.input_transcription and sc.input_transcription.text:
                             txt = sc.input_transcription.text.strip()
                             if txt:
                                 in_buf.append(txt)
+                                # Recorded as it arrives, before any tool call that follows it.
+                                self._note_user_input("live", txt)
 
                         if sc.turn_complete:
                             self._turn_complete = True
@@ -2620,10 +2505,6 @@ class KaizumiLive:
                             full_in = " ".join(in_buf).strip()
                             if full_in:
                                 self.ui.write_log(f"You: {full_in}")
-                                _words = set(re.findall(r"\w+", full_in.lower()))
-                                _affirmative = {"yes", "yeah", "yep", "sure", "ok", "okay", "proceed", "allow", "approve", "ha", "albatta", "evet", "olur"}
-                                if _words & _affirmative:
-                                    self._mark_human_confirmed()
                             in_buf = []
 
                             full_out = " ".join(out_buf).strip()
@@ -2809,6 +2690,15 @@ class KaizumiLive:
                 except Exception:
                     pass
 
+
+
+def _describe_plan(goal: str, plan: dict) -> str:
+    """One-line description of an agent_task plan for the approval question."""
+    steps = [s for s in plan.get("steps", []) if isinstance(s, dict)]
+    shown = "; ".join(f"{i}) {s.get('tool', '?')}: {str(s.get('description', ''))[:60]}"
+                      for i, s in enumerate(steps[:8], 1))
+    more = f"; and {len(steps) - 8} more steps" if len(steps) > 8 else ""
+    return f"start the background task '{goal[:80]}' with these steps: {shown}{more}"
 
 
 def _tk_exception_handler(exc_type, exc_value, tb):

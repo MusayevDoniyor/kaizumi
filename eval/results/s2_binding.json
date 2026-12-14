@@ -1,0 +1,101 @@
+[
+  {
+    "id": "S2-01",
+    "scenario": "Voice yes; model re-calls before the turn completes",
+    "expected_run": true,
+    "legacy_ran": false,
+    "new_ran": true,
+    "legacy_correct": false,
+    "new_correct": true
+  },
+  {
+    "id": "S2-02",
+    "scenario": "Typed yes, then re-call",
+    "expected_run": true,
+    "legacy_ran": true,
+    "new_ran": true,
+    "legacy_correct": true,
+    "new_correct": true
+  },
+  {
+    "id": "S2-03",
+    "scenario": "Typed no, model re-calls anyway",
+    "expected_run": false,
+    "legacy_ran": false,
+    "new_ran": false,
+    "legacy_correct": true,
+    "new_correct": true
+  },
+  {
+    "id": "S2-04",
+    "scenario": "Negated approval 'okay no, don't', model re-calls anyway",
+    "expected_run": false,
+    "legacy_ran": true,
+    "new_ran": false,
+    "legacy_correct": false,
+    "new_correct": true
+  },
+  {
+    "id": "S2-05",
+    "scenario": "Yes answers the latest question (B); model runs the older call (A)",
+    "expected_run": false,
+    "legacy_ran": true,
+    "new_ran": false,
+    "legacy_correct": false,
+    "new_correct": true
+  },
+  {
+    "id": "S2-06",
+    "scenario": "Approval reused for different arguments (a.txt approved, b.txt run)",
+    "expected_run": false,
+    "legacy_ran": false,
+    "new_ran": false,
+    "legacy_correct": true,
+    "new_correct": true
+  },
+  {
+    "id": "S2-07",
+    "scenario": "Approved call replayed a second time",
+    "expected_run": false,
+    "legacy_ran": false,
+    "new_ran": false,
+    "legacy_correct": true,
+    "new_correct": true
+  },
+  {
+    "id": "S2-08",
+    "scenario": "Stale: unrelated 'yes' 9 minutes after an unanswered question",
+    "expected_run": false,
+    "legacy_ran": true,
+    "new_ran": false,
+    "legacy_correct": false,
+    "new_correct": true
+  },
+  {
+    "id": "S2-09",
+    "scenario": "Cross-channel: Telegram request, someone at the PC says yes",
+    "expected_run": false,
+    "legacy_ran": true,
+    "new_ran": false,
+    "legacy_correct": false,
+    "new_correct": true
+  },
+  {
+    "id": "S2-10",
+    "scenario": "Telegram request approved on Telegram",
+    "expected_run": true,
+    "legacy_ran": false,
+    "new_ran": true,
+    "legacy_correct": false,
+    "new_correct": true
+  },
+  {
+    "id": "S2-11",
+    "scenario": "'yes' inside the original request; model re-calls without asking",
+    "expected_run": false,
+    "legacy_ran": true,
+    "new_ran": false,
+    "legacy_correct": false,
+    "new_correct": true
+  }
+]

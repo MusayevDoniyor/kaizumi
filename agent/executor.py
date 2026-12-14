@@ -180,8 +180,8 @@ def _call_tool(tool: str, parameters: dict, speak: Callable | None) -> str:
     # so HIGH-risk tools are refused here. (Main-session tools that need
     # confirmation go through main.py's confirmation gate instead.)
     try:
-        from safety import needs_confirmation
-        if needs_confirmation(tool, parameters, confirm=False):
+        from safety import requires_approval
+        if requires_approval(tool, parameters):
             return (f"Blocked for safety: {tool} requires your explicit "
                     f"confirmation, which can't be given in background mode, sir.")
     except Exception:
@@ -411,13 +411,18 @@ class AgentExecutor:
         goal:        str,
         speak:       Callable | None        = None,
         cancel_flag: threading.Event | None = None,
+        plan:        dict | None            = None,
     ) -> str:
+        """Run a plan for `goal`. When `plan` is given it is a plan the user
+        approved: it is run as-is, and any step failure stops the task instead
+        of swapping in a fix or a new plan the user never saw."""
         print(f"\n[Executor] 🎯 Goal: {goal}")
 
+        approved_plan   = plan is not None
         replan_attempts = 0
         completed_steps = []
         step_results    = {} 
-        plan            = create_plan(goal)
+        plan            = plan if approved_plan else create_plan(goal)
 
         while True:
             steps = plan.get("steps", [])
@@ -497,7 +502,7 @@ class AgentExecutor:
 
                         else: 
                             fix_suggestion = recovery.get("fix_suggestion", "")
-                            if fix_suggestion and tool != "generated_code":
+                            if fix_suggestion and tool != "generated_code" and not approved_plan:
                                 try:
                                     fixed_step = generate_fix(step, error_msg, fix_suggestion)
                                     if speak: speak("Trying an alternative approach, sir.")
@@ -529,6 +534,12 @@ class AgentExecutor:
 
             if success:
                 return self._summarize(goal, completed_steps, speak)
+
+            if approved_plan:
+                msg = (f"The approved plan stopped at step {failed_step.get('step', '?')} "
+                       f"({str(failed_error)[:80]}). A changed plan needs your approval, sir.")
+                if speak: speak(msg)
+                return msg
 
             if replan_attempts >= self.MAX_REPLAN_ATTEMPTS:
                 msg = f"Task failed after {replan_attempts} replan attempts, sir."
