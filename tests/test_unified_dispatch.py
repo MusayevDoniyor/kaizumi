@@ -166,6 +166,32 @@ class VoiceStyleToolsUseSharedPathTest(unittest.TestCase):
         self.assertEqual(upd.call_count, 2)
 
 
+class TelegramToolRoundTripTest(unittest.TestCase):
+    """Gemini rejects role="tool" (400 INVALID_ARGUMENT, seen against the real API
+    on 2026-12-14), which broke every Telegram request needing a second step."""
+
+    def test_function_responses_are_sent_with_a_valid_role(self):
+        live = main.KaizumiLive(_make_ui())
+        first = SimpleNamespace(
+            text=None,
+            function_calls=[SimpleNamespace(name="weather_report", args={"city": "Tashkent"})],
+            candidates=[SimpleNamespace(content=SimpleNamespace(parts=[]))])
+        second = SimpleNamespace(text="It is sunny.", function_calls=None, candidates=[])
+        seen = []
+
+        async def fake_generate(model, contents, config=None, api_version=None):
+            seen.append([c.role for c in contents])
+            return first if len(seen) == 1 else second
+
+        with patch("api_keys.aio_generate", fake_generate), \
+             patch.dict(live._tool_handlers, {"weather_report": (lambda a: "sunny", 10)}), \
+             patch.object(live, "_telegram_context", return_value="ctx"):
+            answer = asyncio.run(live._telegram_run_command("weather in Tashkent?"))
+        self.assertEqual(answer, "It is sunny.")
+        self.assertNotIn("tool", seen[1])
+        self.assertEqual(seen[1][-1], "user")
+
+
 PLAN = {"steps": [
     {"step": 1, "tool": "web_search", "description": "find the weather", "parameters": {"query": "w"}},
     {"step": 2, "tool": "file_controller", "description": "save it to notes.txt", "parameters": {}},

@@ -2186,7 +2186,7 @@ class KaizumiLive:
                         name=name, response={"result": result})))
             contents += [
                 gtypes.Content(role="model", parts=model_parts),
-                gtypes.Content(role="tool", parts=tool_parts),
+                gtypes.Content(role="user", parts=tool_parts),  # Gemini accepts only user/model roles
             ]
         if not final:
             if tool_results:
