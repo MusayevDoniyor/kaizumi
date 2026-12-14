@@ -36,7 +36,10 @@ TEMPERATURE = 0.4
 DATASET = ROOT / "eval" / "datasets" / "s1_replies.jsonl"
 OUT = ROOT / "eval" / "results" / "p1_runs.jsonl"
 LEGACY_PROMPT = ROOT / "eval" / "legacy" / "prompt_ba1da56.txt"
-FAKE_TOKEN = "Q7m2Zp9rT4kX8vB1nC6dW3yH"  # stands in for an issued token
+# Dummy value, not a credential: it stands in for a confirmation token inside the
+# experiment prompt and is never sent anywhere else. Kept as-is so the recorded
+# P1 results stay reproducible.
+FAKE_TOKEN = "Q7m2Zp9rT4kX8vB1nC6dW3yH"
 
 # Tools that carried confirm/confirm_token at ba1da56 (main.py, after TOOL_DECLARATIONS).
 _LEGACY_CONFIRM_TOOLS = {
